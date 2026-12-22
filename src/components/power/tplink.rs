@@ -26,6 +26,21 @@ impl PowerDevice {
 
     pub(super) fn tplink_command<'a>(&'a self, command: &'a str) -> futures::future::LocalBoxFuture<'a, Result<Value, ServerError>> {
         Box::pin(async move {
+            // A stalled socket must not hold request_lock indefinitely. Bound the
+            // entire command, including any child-outlet lookup, not each read.
+            match tokio::time::timeout(Duration::from_secs(5), self.tplink_command_inner(command)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    let msg = format!("Error sending tplink command: {}", command);
+                    log::error!("{}\nTPLink request timed out after 5 seconds", msg);
+                    Err(err(msg))
+                }
+            }
+        })
+    }
+
+    fn tplink_command_inner<'a>(&'a self, command: &'a str) -> futures::future::LocalBoxFuture<'a, Result<Value, ServerError>> {
+        Box::pin(async move {
             let (timer, addr, output_id, port) = match &self.kind {
                 Kind::TpLink { timer, addr, output_id, port } => (timer.clone(), addr.clone(), *output_id, *port),
                 _ => return Err(err("not tplink")),
@@ -100,5 +115,95 @@ impl PowerDevice {
             None => res["system"]["get_sysinfo"].get("relay_state").cloned(),
         };
         v.and_then(|v| v.as_i64()).ok_or_else(|| err("KeyError"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn device(port: u16) -> Rc<PowerDevice> {
+        Rc::new(PowerDevice {
+            name: "test".into(),
+            type_: "tplink_smartplug".into(),
+            state: RefCell::new("off".into()),
+            request_lock: tokio::sync::Mutex::new(()),
+            init_task: Default::default(),
+            locked_while_printing: false,
+            off_when_shutdown: false,
+            off_when_shutdown_delay: 0.0,
+            shutdown_timer: Default::default(),
+            restart_delay: 1.0,
+            klipper_restart: false,
+            bound_services: RefCell::new(Vec::new()),
+            need_scheduled_restart: Cell::new(false),
+            on_when_queued: false,
+            initial_state: Cell::new(None),
+            restrict_actions: true,
+            poll_task: Default::default(),
+            poll_interval: Cell::new(None),
+            last_update_time: Cell::new(0.0),
+            timer_handle: Default::default(),
+            kind: Kind::TpLink {
+                timer: String::new(),
+                addr: "127.0.0.1".into(),
+                output_id: None,
+                port: port.into(),
+            },
+        })
+    }
+
+    async fn read_request(stream: &mut TcpStream) {
+        let length = stream.read_u32().await.unwrap();
+        let mut request = vec![0; length as usize];
+        stream.read_exact(&mut request).await.unwrap();
+    }
+
+    // Exercise both an unanswered request and a reply that stalls partway
+    // through its payload. A later request must work without a server restart.
+    async fn stalled_reply_recovers(partial: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dev = device(listener.local_addr().unwrap().port());
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request(&mut stream).await;
+            if partial {
+                stream.write_all(&[0, 0, 0, 10, 1]).await.unwrap();
+            }
+            // The command deadline should cancel the read and close its socket.
+            let mut byte = [0];
+            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request(&mut stream).await;
+            let response = json!({"system": {"get_sysinfo": {"relay_state": 0}}});
+            stream.write_all(&PowerDevice::tplink_encrypt(response.to_string().as_bytes())).await.unwrap();
+        });
+
+        let first = async {
+            // Same lock lifetime as process_request: errors must unwind it.
+            let _guard = dev.request_lock.lock().await;
+            dev.tplink_info().await
+        };
+        let error = tokio::time::timeout(Duration::from_secs(8), first).await
+            .expect("TPLink request remained stuck").unwrap_err();
+        assert_eq!(error.message, "Error sending tplink command: info");
+        assert!(dev.request_lock.try_lock().is_ok());
+        let next = async {
+            let _guard = dev.request_lock.lock().await;
+            dev.tplink_info().await
+        };
+        assert_eq!(tokio::time::timeout(Duration::from_secs(3), next).await.unwrap().unwrap(), 0);
+        peer.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unanswered_request_times_out_and_recovers() {
+        stalled_reply_recovers(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn partial_reply_times_out_and_recovers() {
+        stalled_reply_recovers(true).await;
     }
 }
